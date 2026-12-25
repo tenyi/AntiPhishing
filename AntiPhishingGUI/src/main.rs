@@ -2813,6 +2813,9 @@ fn scan_mail_with(
     retry: &[u32],
     progress: &mpsc::Sender<ScanEvent>,
 ) -> Result<ScanOutcome> {
+    // backend 寫錯（打錯字或缺參數）時整輪失敗：斷點與最後檢查時間不前進，修正設定後自動補掃。
+    // 完全未設定 LLM 則是使用者的選擇，照常掃描但不搬移
+    let llm = llm_config_checked(&config.llm).context("LLM 設定錯誤，修正後會自動補掃")?;
     let mut session = open()?;
     let selected = session
         .select(&config.imap.source_mailbox)
@@ -2820,14 +2823,6 @@ fn scan_mail_with(
     let selected_uidvalidity = selected.uid_validity;
     let original_uidvalidity = selected_uidvalidity.unwrap_or(0);
     let mut lines: Vec<String> = Vec::new();
-    // backend 寫錯（打錯字或缺參數）時明確提示；GUI 未設定 LLM 時本來就不搬移，故照常掃描
-    let llm = match llm_config_checked(&config.llm) {
-        Ok(llm) => llm,
-        Err(error) => {
-            lines.push(format!("LLM 設定錯誤，本輪不使用 LLM：{error:#}"));
-            None
-        }
-    };
     // 沒有 LLM 時重判無意義：重試清單原樣保留，待 LLM 恢復後再處理
     let retry = if llm.is_some() { retry } else { &[] };
     let mut scanned = 0;
@@ -3032,7 +3027,7 @@ fn scan_mail_with(
                 failed: interrupted.is_some(),
             });
         }
-        // 有抓取失敗＝整輪失敗（不可回報成無新郵件）；只有其他提示行（如 LLM 設定錯誤、
+        // 有抓取失敗＝整輪失敗（不可回報成無新郵件）；只有其他提示行（如
         // 內容為空）時照常寫日誌；完全沒有內容才是真正的空掃
         let failed = fetch_failures > 0;
         let no_new_mail = lines.is_empty();
@@ -3347,6 +3342,20 @@ mod tests {
         assert!(outcome.lines.iter().any(|line| line.contains("〈m3〉")));
         // 未設定 LLM：不得將郵件標為已完成判定
         assert!(outcome.done_uids.is_empty());
+    }
+
+    #[test]
+    fn invalid_llm_config_fails_before_scanning() {
+        let mut config = Config::default();
+        config.llm.backend = Some("claud".into());
+        let date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let (progress, _events) = mpsc::channel();
+        let open = || panic!("設定錯誤時不應連線");
+        let Err(error) = scan_mail_with(open, &config, &[date], Some((7, 2)), &[1], &progress)
+        else {
+            panic!("設定錯誤時整輪應失敗");
+        };
+        assert!(format!("{error:#}").contains("LLM 設定錯誤"));
     }
 
     #[test]
