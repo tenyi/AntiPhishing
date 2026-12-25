@@ -1870,3 +1870,16 @@ fn shared_jev_evaluation_obeys_configured_scoring() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn move_reason_omits_llm_error_detail() {
+    let config = eml_test_config("threshold = 6\nsuspicious_keywords = []");
+    let mut failures = 0;
+    let mut ev = evaluate_mail(b"Subject: hi\r\n\r\nbody", &config, &None, &mut failures).unwrap();
+    ev.rule_reasons = vec!["命中規則".into()];
+    assert_eq!(ev.move_reason(), "未設定 LLM；命中規則");
+    ev.retry_needed = true;
+    ev.basis = "規則（LLM 失敗）";
+    ev.llm_text = "LLM 判定失敗：<html>502</html>".into();
+    assert_eq!(ev.move_reason(), "規則（LLM 失敗）；命中規則");
+}

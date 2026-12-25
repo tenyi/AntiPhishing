@@ -29,6 +29,18 @@ pub struct MailEvaluation {
     pub trust_warning: Option<String>,
 }
 
+impl MailEvaluation {
+    /// 供確認清單顯示的理由；LLM 失敗時只列判定依據，錯誤全文（可能是整頁 HTML）僅寫日誌。
+    pub fn move_reason(&self) -> String {
+        let verdict = if self.retry_needed {
+            self.basis
+        } else {
+            &self.llm_text
+        };
+        format!("{verdict}；{}", self.rule_reasons.join("；"))
+    }
+}
+
 /// 去掉 UTF-8 BOM 與 mbox 格式開頭的 `From ` 行（不是 `From:` 標頭）
 pub fn normalize_eml_bytes(raw: &[u8]) -> &[u8] {
     let raw = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw);

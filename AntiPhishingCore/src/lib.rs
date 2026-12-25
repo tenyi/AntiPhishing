@@ -9,6 +9,8 @@ pub mod mailbox;
 
 pub use config::*;
 pub use eval::*;
+/// 供前端使用與核心相同版本的 IMAP 型別。
+pub use imap;
 pub use llm::*;
 pub use mail::*;
 pub use mailbox::*;

@@ -132,9 +132,27 @@ pub fn finish_login(
         .context("IMAP 登入失敗")
 }
 
-/// 只有完整的 NO／BAD 回應代表連線仍可繼續使用；逾時或協定錯誤須結束本輪。
+/// 只有完整的 NO／BAD 回應代表連線仍可繼續使用；逾時或協定錯誤須重新連線。
 pub fn imap_command_rejected(error: &imap::Error) -> bool {
     matches!(error, imap::Error::No(_) | imap::Error::Bad(_))
+}
+
+/// 掃描中連續發生連線錯誤達此次數即停止本輪，避免伺服器異常時無止盡重連。
+pub const MAX_CONNECTION_FAILURES: u32 = 3;
+
+/// 於重新建立的連線開啟來源信箱；信箱世代不同時回報錯誤，避免沿用失效的 UID。
+pub fn select_same_generation(
+    mut session: Session<imap::Connection>,
+    mailbox: &str,
+    uidvalidity: Option<u32>,
+) -> Result<Session<imap::Connection>> {
+    let selected = session
+        .select(mailbox)
+        .with_context(|| format!("無法開啟來源信箱：{mailbox}"))?;
+    if selected.uid_validity != uidvalidity {
+        bail!("來源信箱 UIDVALIDITY 已變更");
+    }
+    Ok(session)
 }
 
 /// 僅在伺服器明確拒絕 BODY.PEEK 時改用 RFC822，斷線後不再送第二次指令。

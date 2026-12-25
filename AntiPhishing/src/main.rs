@@ -81,6 +81,8 @@ fn main() -> Result<()> {
 
     // 進度顯示在 stderr，stdout 保留給判定結果，方便管線處理
     let progress_width = Cell::new(0usize);
+    // 先搜尋完所有日期再逐封判定，搜尋失敗時不會丟棄已完成的判定
+    let mut searches: Vec<(NaiveDate, Vec<u32>)> = Vec::new();
     for date in &dates {
         let mut uids: Vec<u32> = session
             .uid_search(format!("ON {}", date.format("%d-%b-%Y")))
@@ -89,26 +91,58 @@ fn main() -> Result<()> {
             .collect();
         // 由小到大排序：處理順序穩定，進度計數也與 UID 對應
         uids.sort_unstable();
-        // LLM 連續失敗熔斷：本日期內連續失敗 ≥3 次後，本輪剩餘信件直接採規則評分，
-        // 避免 LLM 服務當機時每封都等待逾時上限。
-        let mut llm_consecutive_failures: u32 = 0;
         show_progress(
             &progress_width,
             format!("搜尋 {date}：找到 {} 封待檢查", uids.len()),
         );
+        searches.push((*date, uids));
+    }
+    let found: usize = searches.iter().map(|(_, uids)| uids.len()).sum();
+    let mut attempted = 0;
+    let mut connection_failures = 0;
+    // 連線無法恢復而提前停止的原因；已完成的判定仍照常輸出與搬移
+    let mut interrupted: Option<String> = None;
+    'scan: for (_, uids) in searches {
+        // LLM 連續失敗熔斷：本日期內連續失敗 ≥3 次後，本輪剩餘信件直接採規則評分，
+        // 避免 LLM 服務當機時每封都等待逾時上限。
+        let mut llm_consecutive_failures: u32 = 0;
         let total = uids.len();
         for (index, uid) in uids.into_iter().enumerate() {
+            attempted += 1;
             // BODY.PEEK[] 依 RFC 3501 § 6.4.5 不會觸發 \Seen；RFC822 fallback 在多數伺服器上會。
             // 只在 fallback 路徑才還原未讀，避免對未讀信件多發一次無意義的 STORE。
             let (messages, used_fallback) = match fetch_message(&mut session, uid) {
-                Ok(result) => result,
+                Ok(result) => {
+                    connection_failures = 0;
+                    result
+                }
                 Err(error) if imap_command_rejected(&error) => {
+                    connection_failures = 0;
                     lines.push(format!("無法讀取郵件 UID {uid}（略過）：{error:#}"));
                     continue;
                 }
-                // 不在失效連線上重試後續郵件；整輪不推進進度，下一輪重新連線補掃。
+                // 不沿用失效連線：重新連線後從下一封繼續，單封問題不中斷整輪
                 Err(error) => {
-                    return Err(error).context(format!("IMAP 連線無法繼續，停止掃描（UID {uid}）"));
+                    lines.push(format!("讀取郵件 UID {uid} 時連線中斷（略過）：{error:#}"));
+                    connection_failures += 1;
+                    match connect(&config.imap).and_then(|new_session| {
+                        select_same_generation(
+                            new_session,
+                            &config.imap.source_mailbox,
+                            original_uidvalidity,
+                        )
+                    }) {
+                        Ok(new_session) => session = new_session,
+                        Err(error) => {
+                            interrupted = Some(format!("重新連線失敗：{error:#}"));
+                            break 'scan;
+                        }
+                    }
+                    if connection_failures >= MAX_CONNECTION_FAILURES {
+                        interrupted = Some(format!("連續 {connection_failures} 封讀取時斷線"));
+                        break 'scan;
+                    }
+                    continue;
                 }
             };
             // 伺服器可能在回應中夾帶其他郵件的旗標更新（未經要求的 FETCH），須以 UID 比對
@@ -147,10 +181,14 @@ fn main() -> Result<()> {
             if let Some(warning) = &ev.trust_warning {
                 lines.push(format!("注意：〈{subject}〉{warning}"));
             }
-            let reason = format!("{}；{}", ev.llm_text, ev.rule_reasons.join("；"));
             if ev.flagged {
+                if ev.retry_needed {
+                    lines.push(format!("〈{subject}〉改採規則評分：{}", ev.llm_text));
+                }
+                let reason = ev.move_reason();
                 pending.push((uid, subject, ev.final_score, reason));
             } else {
+                let reason = format!("{}；{}", ev.llm_text, ev.rule_reasons.join("；"));
                 lines.push(format!(
                     "略過〈{subject}〉（評分 {}；{reason}）",
                     ev.final_score
@@ -292,6 +330,9 @@ fn main() -> Result<()> {
         println!(
             "提示：在 config.toml 的 [llm] 設定 backend（如 \"claude\"、\"agy\"）或 API base_url 與 model 即可啟用 LLM 判定。"
         );
+    }
+    if let Some(cause) = interrupted {
+        bail!("掃描提前停止，尚有 {} 封未檢查：{cause}", found - attempted);
     }
     Ok(())
 }

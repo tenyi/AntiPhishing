@@ -624,12 +624,37 @@ fn save_config(draft: &Config, active: &mut Config, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 變更信箱時儲存設定並移除舊進度檔：先移開進度檔再寫設定，寫入失敗則移回原位。
+fn save_config_and_reset_state(
+    draft: &Config,
+    active: &mut Config,
+    config_path: &Path,
+    state_path: &Path,
+) -> Result<()> {
+    let backup = state_path.with_extension("toml.bak");
+    let has_state = match fs::rename(state_path, &backup) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error).context("無法清除舊信箱進度"),
+    };
+    if let Err(error) = save_config(draft, active, config_path) {
+        if has_state && let Err(restore_error) = fs::rename(&backup, state_path) {
+            return Err(error.context(format!(
+                "掃描進度檔還原失敗（{restore_error}），備份位於 {}",
+                backup.display()
+            )));
+        }
+        return Err(error);
+    }
+    if has_state {
+        let _ = fs::remove_file(&backup);
+    }
+    Ok(())
+}
+
+/// 是否為同一個來源信箱；連線方式（port／protocol）不影響信箱身分，信箱重建由 UIDVALIDITY 把關。
 fn same_source_mailbox(a: &ImapConfig, b: &ImapConfig) -> bool {
-    a.host == b.host
-        && a.port == b.port
-        && a.protocol == b.protocol
-        && a.username == b.username
-        && a.source_mailbox == b.source_mailbox
+    a.host == b.host && a.username == b.username && a.source_mailbox == b.source_mailbox
 }
 
 struct App {
@@ -642,6 +667,8 @@ struct App {
     active_view: ActiveView,
     /// 儲存設定成功後的提示時間戳（用於暫時顯示已儲存提示）
     settings_saved_toast: Option<Instant>,
+    /// 最近一次儲存設定失敗的原因（顯示於設定頁，下次儲存時清除）
+    settings_error: Option<String>,
     /// 掃描進行中的即時進度（目前檢查哪封信）；空字串表示無掃描進行
     scan_progress: String,
     /// 執行紀錄（僅保留當日條目；完整歷史見每日日誌檔）
@@ -785,6 +812,7 @@ impl App {
             status,
             active_view,
             settings_saved_toast: None,
+            settings_error: None,
             scan_progress: String::new(),
             logs,
             log_error_reported: false,
@@ -848,23 +876,27 @@ impl App {
         });
     }
 
-    fn save(&mut self) {
+    fn save(&mut self, ctx: &egui::Context) {
         self.settings_saved_toast = None;
+        self.settings_error = None;
         // 舊 worker 的結果不能套用到新帳號／信箱；作業結束後再儲存。
         if self.receiver.is_some() || self.move_receiver.is_some() || self.eml_receiver.is_some() {
-            self.status = "背景作業進行中，請待完成後再儲存設定。".into();
+            self.settings_error =
+                Some("設定尚未儲存：背景作業進行中，請待完成後再按一次儲存。".into());
             return;
         }
         let mailbox_changed = !same_source_mailbox(&self.saved_config.imap, &self.config.imap);
-        // 先移除舊進度再切換設定；移除失敗時保留原設定，避免重啟誤用舊 UID。
-        if mailbox_changed
-            && let Err(error) = fs::remove_file(scan_state_path())
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            self.status = format!("無法清除舊信箱進度，設定未儲存：{error}");
-            return;
-        }
-        match save_config(&self.config, &mut self.saved_config, &config_path()) {
+        let result = if mailbox_changed {
+            save_config_and_reset_state(
+                &self.config,
+                &mut self.saved_config,
+                &config_path(),
+                &scan_state_path(),
+            )
+        } else {
+            save_config(&self.config, &mut self.saved_config, &config_path())
+        };
+        match result {
             Ok(()) => {
                 if mailbox_changed {
                     self.last_seen = None;
@@ -874,6 +906,8 @@ impl App {
                     self.last_mail = None;
                     self.pending_queue.clear();
                     self.show_confirm_dialog = false;
+                    // 確認對話框會將視窗置頂，清空清單時一併還原
+                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                     self.push_log(
                         "來源帳號或信箱已變更，已清除舊掃描進度與待確認清單；郵件未搬移。".into(),
                     );
@@ -882,7 +916,11 @@ impl App {
                 self.status = "設定已儲存。".into();
                 self.settings_saved_toast = Some(Instant::now());
             }
-            Err(error) => self.status = format!("儲存失敗：{error}"),
+            Err(error) => {
+                let message = format!("設定儲存失敗：{error:#}");
+                self.status = message.clone();
+                self.settings_error = Some(message);
+            }
         }
     }
 
@@ -1180,7 +1218,13 @@ impl App {
                     for line in &outcome.lines {
                         self.push_log(line.clone());
                     }
-                    self.status = outcome.lines.last().cloned().unwrap_or_default();
+                    // 失敗原因在第一行，正常完成的摘要在最後一行
+                    let status_line = if outcome.failed {
+                        outcome.lines.first()
+                    } else {
+                        outcome.lines.last()
+                    };
+                    self.status = status_line.cloned().unwrap_or_default();
                     // 同一個斷點＝相同信箱世代且相同來源信箱（舊版未記信箱名稱視為相同）
                     let same_generation = self
                         .last_seen
@@ -1837,7 +1881,7 @@ impl App {
             )
             .fill(pal.primary);
             if ui.add(save_button).clicked() {
-                self.save();
+                self.save(ui.ctx());
             }
 
             if let Some(saved_at) = self.settings_saved_toast {
@@ -1852,6 +1896,9 @@ impl App {
                 }
             }
         });
+        if let Some(error) = &self.settings_error {
+            ui.label(egui::RichText::new(error).color(pal.danger).strong());
+        }
 
         ui.separator();
 
@@ -2747,11 +2794,31 @@ fn scan_mail(
     retry: &[u32],
     progress: &mpsc::Sender<ScanEvent>,
 ) -> Result<ScanOutcome> {
-    let mut session = connect(&config.imap)?;
+    scan_mail_with(
+        || connect(&config.imap),
+        config,
+        dates,
+        last_seen,
+        retry,
+        progress,
+    )
+}
+
+/// `scan_mail` 的主體；連線方式由呼叫端提供，供測試以本機假伺服器驗證斷線處理。
+fn scan_mail_with(
+    open: impl Fn() -> Result<imap::Session<imap::Connection>>,
+    config: &Config,
+    dates: &[NaiveDate],
+    last_seen: Option<(u32, u32)>,
+    retry: &[u32],
+    progress: &mpsc::Sender<ScanEvent>,
+) -> Result<ScanOutcome> {
+    let mut session = open()?;
     let selected = session
         .select(&config.imap.source_mailbox)
         .with_context(|| format!("無法開啟來源信箱：{}", config.imap.source_mailbox))?;
-    let original_uidvalidity = selected.uid_validity.unwrap_or(0);
+    let selected_uidvalidity = selected.uid_validity;
+    let original_uidvalidity = selected_uidvalidity.unwrap_or(0);
     let mut lines: Vec<String> = Vec::new();
     // backend 寫錯（打錯字或缺參數）時明確提示；GUI 未設定 LLM 時本來就不搬移，故照常掃描
     let llm = match llm_config_checked(&config.llm) {
@@ -2761,6 +2828,8 @@ fn scan_mail(
             None
         }
     };
+    // 沒有 LLM 時重判無意義：重試清單原樣保留，待 LLM 恢復後再處理
+    let retry = if llm.is_some() { retry } else { &[] };
     let mut scanned = 0;
     // 抓取失敗次數：全部抓取失敗（scanned == 0）時視為整輪失敗，不可回報成「無新郵件」
     let mut fetch_failures = 0;
@@ -2774,6 +2843,8 @@ fn scan_mail(
     sorted_dates.sort_unstable();
     sorted_dates.dedup();
 
+    // 先搜尋完所有日期再逐封判定：搜尋失敗不會丟棄已完成的判定，中斷時也知道哪些尚未檢查
+    let mut queue: Vec<(NaiveDate, u32)> = Vec::new();
     for date in &sorted_dates {
         let mut uids: Vec<u32> = session
             .uid_search(format!("ON {}", date.format("%d-%b-%Y")))
@@ -2782,9 +2853,6 @@ fn scan_mail(
             .collect();
         uids.sort_unstable();
         uids = filter_new_uids(uids, last_seen, retry, original_uidvalidity);
-        // LLM 連續失敗熔斷：本日期內連續失敗 ≥3 次後，本輪剩餘信件直接採規則評分，
-        // 避免 LLM 服務當機時每封都等待逾時上限。
-        let mut llm_consecutive_failures: u32 = 0;
         if !uids.is_empty() {
             progress
                 .send(ScanEvent::Progress(format!(
@@ -2793,95 +2861,163 @@ fn scan_mail(
                 )))
                 .ok();
         }
-        let total = uids.len();
-        for (index, uid) in uids.into_iter().enumerate() {
-            // BODY.PEEK[] 依 RFC 3501 § 6.4.5 不會觸發 \Seen；RFC822 fallback 在多數伺服器上會。
-            // 只在 fallback 路徑才還原未讀，避免對未讀信件多發一次無意義的 STORE。
-            let (messages, used_fallback) = match fetch_message(&mut session, uid) {
-                Ok(result) => result,
-                Err(error) if imap_command_rejected(&error) => {
-                    lines.push(format!("無法讀取郵件 UID {uid}（略過）：{error:#}"));
-                    fetch_failures += 1;
-                    retry_uids.push(uid);
-                    continue;
-                }
-                // 不在失效連線上重試後續郵件；整輪不推進進度，下一輪重新連線補掃。
-                Err(error) => {
-                    return Err(error).context(format!("IMAP 連線無法繼續，停止掃描（UID {uid}）"));
-                }
-            };
-            // 伺服器可能在回應中夾帶其他郵件的旗標更新（未經要求的 FETCH），須以 UID 比對
-            let Some(message) = messages.iter().find(|m| m.uid == Some(uid)) else {
-                lines.push(format!("郵件 UID {uid} 內容為空或已被刪除，略過。"));
+        queue.extend(uids.into_iter().map(|uid| (*date, uid)));
+    }
+    // 重試項目排在新郵件之後：反覆出錯的郵件不會擋住尚未檢查的郵件
+    queue.sort_by_key(|(_, uid)| retry.contains(uid));
+
+    let total = queue.len();
+    // LLM 連續失敗熔斷：同一日期內連續失敗 ≥3 次後，該日期剩餘信件直接採規則評分，
+    // 避免 LLM 服務當機時每封都等待逾時上限。
+    let mut llm_consecutive_failures: u32 = 0;
+    let mut current_date: Option<NaiveDate> = None;
+    let mut connection_failures: u32 = 0;
+    let mut session_alive = true;
+    // 連線無法恢復而提前停止的原因；已完成的判定仍照常回報
+    let mut interrupted: Option<String> = None;
+    for (index, &(date, uid)) in queue.iter().enumerate() {
+        if current_date != Some(date) {
+            current_date = Some(date);
+            llm_consecutive_failures = 0;
+        }
+        // BODY.PEEK[] 依 RFC 3501 § 6.4.5 不會觸發 \Seen；RFC822 fallback 在多數伺服器上會。
+        // 只在 fallback 路徑才還原未讀，避免對未讀信件多發一次無意義的 STORE。
+        let (messages, used_fallback) = match fetch_message(&mut session, uid) {
+            Ok(result) => {
+                connection_failures = 0;
+                result
+            }
+            Err(error) if imap_command_rejected(&error) => {
+                connection_failures = 0;
+                lines.push(format!("無法讀取郵件 UID {uid}（略過）：{error:#}"));
+                fetch_failures += 1;
+                retry_uids.push(uid);
                 continue;
-            };
-            // 記錄掃描當下是否為未讀取狀態（不含 \Seen 旗標）
-            let was_unread = is_message_unread(message.flags());
-            // 內文為空或無法解析屬永久性問題，重試無益：斷點越過它，避免每輪重複記錄
-            let Some(bytes) = message.body() else {
-                lines.push(format!("郵件 UID {uid} 內容為空或已被刪除，略過。"));
+            }
+            // 不沿用失效連線：該封列入重試並讓斷點越過它，重新連線後從下一封繼續
+            Err(error) => {
+                lines.push(format!(
+                    "讀取郵件 UID {uid} 時連線中斷（略過，下輪重試）：{error:#}"
+                ));
+                retry_uids.push(uid);
+                max_checked_uid = Some(max_checked_uid.map_or(uid, |seen| seen.max(uid)));
+                connection_failures += 1;
+                match open().and_then(|new_session| {
+                    select_same_generation(
+                        new_session,
+                        &config.imap.source_mailbox,
+                        selected_uidvalidity,
+                    )
+                }) {
+                    Ok(new_session) => session = new_session,
+                    Err(error) => {
+                        session_alive = false;
+                        interrupted = Some(format!("重新連線失敗：{error:#}"));
+                    }
+                }
+                if interrupted.is_none() && connection_failures >= MAX_CONNECTION_FAILURES {
+                    interrupted = Some(format!("連續 {connection_failures} 封讀取時斷線"));
+                }
+                if let Some(cause) = &interrupted {
+                    let remaining = &queue[index + 1..];
+                    // 低於斷點的未檢查郵件須列入重試，否則下輪會被當成已檢查
+                    retry_uids.extend(
+                        remaining
+                            .iter()
+                            .map(|(_, uid)| *uid)
+                            .filter(|uid| max_checked_uid.is_some_and(|max| *uid <= max)),
+                    );
+                    lines.insert(
+                        0,
+                        format!(
+                            "掃描提前停止，尚有 {} 封未檢查，下輪繼續：{cause}",
+                            remaining.len()
+                        ),
+                    );
+                    break;
+                }
+                continue;
+            }
+        };
+        // 伺服器可能在回應中夾帶其他郵件的旗標更新（未經要求的 FETCH），須以 UID 比對
+        let Some(message) = messages.iter().find(|m| m.uid == Some(uid)) else {
+            lines.push(format!("郵件 UID {uid} 內容為空或已被刪除，略過。"));
+            continue;
+        };
+        // 記錄掃描當下是否為未讀取狀態（不含 \Seen 旗標）
+        let was_unread = is_message_unread(message.flags());
+        // 內文為空或無法解析屬永久性問題，重試無益：斷點越過它，避免每輪重複記錄
+        let Some(bytes) = message.body() else {
+            lines.push(format!("郵件 UID {uid} 內容為空或已被刪除，略過。"));
+            max_checked_uid = Some(max_checked_uid.map_or(uid, |seen| seen.max(uid)));
+            done_uids.push(uid);
+            if used_fallback && was_unread {
+                let _ = restore_unread_status(&mut session, uid);
+            }
+            continue;
+        };
+        let mail = match parse_mail(bytes) {
+            Ok(mail) => mail,
+            Err(error) => {
+                lines.push(format!("無法解析郵件 UID {uid} 內容（略過）：{error:#}"));
                 max_checked_uid = Some(max_checked_uid.map_or(uid, |seen| seen.max(uid)));
                 done_uids.push(uid);
                 if used_fallback && was_unread {
                     let _ = restore_unread_status(&mut session, uid);
                 }
                 continue;
-            };
-            let mail = match parse_mail(bytes) {
-                Ok(mail) => mail,
-                Err(error) => {
-                    lines.push(format!("無法解析郵件 UID {uid} 內容（略過）：{error:#}"));
-                    max_checked_uid = Some(max_checked_uid.map_or(uid, |seen| seen.max(uid)));
-                    done_uids.push(uid);
-                    if used_fallback && was_unread {
-                        let _ = restore_unread_status(&mut session, uid);
-                    }
-                    continue;
-                }
-            };
-            let subject = mail.headers.get_first_value("Subject").unwrap_or_default();
-            scanned += 1;
-            progress
-                .send(ScanEvent::Progress(progress_text(
-                    index + 1,
-                    total,
-                    &subject,
-                )))
-                .ok();
-            let ev = evaluate_parsed_mail(
-                &mail,
-                &config.detection,
-                &llm,
-                &mut llm_consecutive_failures,
-            );
-            max_checked_uid = Some(max_checked_uid.map_or(uid, |seen| seen.max(uid)));
-            last_checked = Some((*date, uid, subject.clone()));
-            if let Some(warning) = &ev.trust_warning {
-                lines.push(format!("注意：〈{subject}〉{warning}"));
             }
-            let reason = format!("{}；{}", ev.llm_text, ev.rule_reasons.join("；"));
-            // GUI 未設定 LLM 時只記錄結果；CLI 與 .eml 仍採用規則判定。
-            if llm.is_some() && ev.flagged {
-                pending.push((uid, subject.clone(), ev.final_score, reason));
+        };
+        let subject = mail.headers.get_first_value("Subject").unwrap_or_default();
+        scanned += 1;
+        progress
+            .send(ScanEvent::Progress(progress_text(
+                index + 1,
+                total,
+                &subject,
+            )))
+            .ok();
+        let ev = evaluate_parsed_mail(
+            &mail,
+            &config.detection,
+            &llm,
+            &mut llm_consecutive_failures,
+        );
+        max_checked_uid = Some(max_checked_uid.map_or(uid, |seen| seen.max(uid)));
+        last_checked = Some((date, uid, subject.clone()));
+        if let Some(warning) = &ev.trust_warning {
+            lines.push(format!("注意：〈{subject}〉{warning}"));
+        }
+        let reason = format!("{}；{}", ev.llm_text, ev.rule_reasons.join("；"));
+        // GUI 未設定 LLM 時只記錄結果；CLI 與 .eml 仍採用規則判定。
+        if llm.is_some() && ev.flagged {
+            if ev.retry_needed {
+                lines.push(format!("〈{subject}〉改採規則評分：{}", ev.llm_text));
+            }
+            pending.push((uid, subject.clone(), ev.final_score, ev.move_reason()));
+            done_uids.push(uid);
+        } else if ev.retry_needed {
+            retry_uids.push(uid);
+            lines.push(format!("暫緩〈{subject}〉（{reason}，下輪重試）"));
+        } else {
+            // 未經 LLM 判定者不算完成，不可自重試清單移除
+            if llm.is_some() {
                 done_uids.push(uid);
-            } else if ev.retry_needed {
-                retry_uids.push(uid);
-                lines.push(format!("暫緩〈{subject}〉（{reason}，下輪重試）"));
-            } else {
-                done_uids.push(uid);
-                lines.push(format!(
-                    "略過〈{subject}〉（評分 {}；{reason}）",
-                    ev.final_score
-                ));
             }
-            if used_fallback && was_unread {
-                let _ = restore_unread_status(&mut session, uid);
-            }
+            lines.push(format!(
+                "略過〈{subject}〉（評分 {}；{reason}）",
+                ev.final_score
+            ));
+        }
+        if used_fallback && was_unread {
+            let _ = restore_unread_status(&mut session, uid);
         }
     }
     if scanned == 0 {
-        session.logout().ok();
-        // 本輪只有永久性略過（空內文／無法解析）時，斷點也要前進
+        if session_alive {
+            session.logout().ok();
+        }
+        // 本輪只有永久性略過（空內文／無法解析）或斷線略過時，斷點也要前進
         if let Some(max_uid) = max_checked_uid {
             return Ok(ScanOutcome {
                 lines,
@@ -2893,7 +3029,7 @@ fn scan_mail(
                 source_mailbox: config.imap.source_mailbox.clone(),
                 retry_uids,
                 done_uids,
-                failed: false,
+                failed: interrupted.is_some(),
             });
         }
         // 有抓取失敗＝整輪失敗（不可回報成無新郵件）；只有其他提示行（如 LLM 設定錯誤、
@@ -2941,6 +3077,13 @@ fn scan_mail(
                 source_mailbox: config.imap.source_mailbox.clone(),
             });
         }
+    } else if !session_alive {
+        // 連線已失效無法搬移：改列重試，下輪重新判定後搬移
+        for (uid, subject, ..) in pending {
+            lines.push(format!("連線中斷，〈{subject}〉尚未搬移，下輪重試。"));
+            done_uids.retain(|done| *done != uid);
+            retry_uids.push(uid);
+        }
     } else if !pending.is_empty() {
         // 未啟用確認：自動立即搬移
         if let Err(error) = ensure_phishing_mailbox(&mut session, &config.imap.phishing_mailbox) {
@@ -2977,7 +3120,9 @@ fn scan_mail(
         }
     }
 
-    session.logout().ok();
+    if session_alive {
+        session.logout().ok();
+    }
 
     let scanned_dates = dates_summary(dates);
     if llm.is_none() {
@@ -3011,7 +3156,7 @@ fn scan_mail(
         source_mailbox: config.imap.source_mailbox.clone(),
         retry_uids,
         done_uids,
-        failed: false,
+        failed: interrupted.is_some(),
     })
 }
 
@@ -3117,7 +3262,131 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_identity_includes_account_and_server() {
+    fn failed_mailbox_change_keeps_scan_state() {
+        let dir = temp_test_dir("mailbox_change");
+        let state = dir.join("scan_state.toml");
+        fs::write(&state, "舊進度").unwrap();
+        let mut active = Config::default();
+        let mut draft = active.clone();
+        draft.imap.source_mailbox = "新信箱".into();
+        // 目標是資料夾，寫入必須失敗；進度檔須保留。
+        assert!(save_config_and_reset_state(&draft, &mut active, &dir, &state).is_err());
+        assert_eq!(fs::read_to_string(&state).unwrap(), "舊進度");
+        assert_eq!(active.imap.source_mailbox, "INBOX");
+        let config = dir.join("config.toml");
+        save_config_and_reset_state(&draft, &mut active, &config, &state).unwrap();
+        assert!(!state.exists());
+        assert!(!state.with_extension("toml.bak").exists());
+        assert_eq!(active.imap.source_mailbox, "新信箱");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 本機假 IMAP 伺服器：FETCH 到 `poison` 內的 UID 即斷線；最多接受 `max_connections` 次連線。
+    fn scan_fake_mailbox(
+        config: &Config,
+        uids: &[u32],
+        poison: &[u32],
+        max_connections: usize,
+        last_seen: Option<(u32, u32)>,
+        retry: &[u32],
+    ) -> ScanOutcome {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (uids, poison) = (uids.to_vec(), poison.to_vec());
+        thread::spawn(move || {
+            for _ in 0..max_connections {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                write!(socket, "* OK ready\r\n").unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    let tag = words[0];
+                    if words[1] == "SELECT" {
+                        write!(socket, "* OK [UIDVALIDITY 7] ok\r\n").unwrap();
+                    } else if words[1..3] == ["UID", "SEARCH"] {
+                        let list: Vec<String> = uids.iter().map(u32::to_string).collect();
+                        write!(socket, "* SEARCH {}\r\n", list.join(" ")).unwrap();
+                    } else if words[1..3] == ["UID", "FETCH"] {
+                        let uid: u32 = words[3].parse().unwrap();
+                        if poison.contains(&uid) {
+                            break;
+                        }
+                        let mail = format!("Subject: m{uid}\r\n\r\nbody");
+                        write!(
+                            socket,
+                            "* 1 FETCH (UID {uid} FLAGS (\\Seen) BODY[] {{{}}}\r\n{mail})\r\n",
+                            mail.len()
+                        )
+                        .unwrap();
+                    }
+                    write!(socket, "{tag} OK done\r\n").unwrap();
+                    line.clear();
+                }
+            }
+        });
+        let open = || {
+            let socket = std::net::TcpStream::connect(addr)?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut client = imap::Client::new(Box::new(socket) as imap::Connection);
+            client.read_greeting()?;
+            Ok(client.login("t", "t").map_err(|(error, _)| error)?)
+        };
+        let date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let (progress, _events) = mpsc::channel();
+        scan_mail_with(open, config, &[date], last_seen, retry, &progress).unwrap()
+    }
+
+    #[test]
+    fn broken_mail_does_not_block_following_mail() {
+        let outcome = scan_fake_mailbox(&Config::default(), &[1, 2, 3], &[2], 2, None, &[]);
+        assert!(!outcome.failed, "{:?}", outcome.lines);
+        assert_eq!(outcome.max_checked_uid, Some(3));
+        assert_eq!(outcome.retry_uids, [2]);
+        assert!(outcome.lines.iter().any(|line| line.contains("〈m3〉")));
+        // 未設定 LLM：不得將郵件標為已完成判定
+        assert!(outcome.done_uids.is_empty());
+    }
+
+    #[test]
+    fn lost_connection_keeps_partial_result() {
+        let outcome = scan_fake_mailbox(&Config::default(), &[1, 2, 3], &[2], 1, None, &[]);
+        assert!(outcome.failed);
+        assert!(outcome.lines[0].contains("尚有 1 封未檢查"));
+        // 斷點停在出錯郵件，UID 3 下輪仍視為新郵件
+        assert_eq!(outcome.max_checked_uid, Some(2));
+        assert_eq!(outcome.retry_uids, [2]);
+        assert!(outcome.lines.iter().any(|line| line.contains("〈m1〉")));
+    }
+
+    #[test]
+    fn retry_items_run_last_and_stay_pending_when_llm_fails() {
+        // LLM 位址無人監聽：判定必定失敗；重試項目 1 會斷線且無法重連
+        let mut config = Config::default();
+        config.llm.base_url = "http://127.0.0.1:1".into();
+        config.llm.model = "test".into();
+        config.llm.timeout_secs = 2;
+        config.detection.threshold = 0;
+        config.gui.confirm_before_move = false;
+        let outcome = scan_fake_mailbox(&config, &[1, 2, 3], &[1], 1, Some((7, 2)), &[1, 2]);
+        assert!(outcome.failed);
+        // 新郵件 3 先完成判定，但連線失效無法搬移，與未檢查的 2 一併保留重試
+        assert!(
+            outcome
+                .lines
+                .iter()
+                .any(|line| line.contains("〈m3〉尚未搬移"))
+        );
+        assert_eq!(outcome.max_checked_uid, Some(3));
+        let mut retry = outcome.retry_uids.clone();
+        retry.sort_unstable();
+        assert_eq!(retry, [1, 2, 3]);
+        assert!(outcome.done_uids.is_empty());
+    }
+
+    #[test]
+    fn mailbox_identity_ignores_connection_method() {
         let original = Config::default().imap;
         assert!(same_source_mailbox(&original, &original));
         for field in ["host", "username", "source_mailbox", "port", "protocol"] {
@@ -3130,7 +3399,8 @@ mod tests {
                 "protocol" => changed.protocol = "starttls".into(),
                 _ => unreachable!(),
             }
-            assert!(!same_source_mailbox(&original, &changed), "{field}");
+            let same = matches!(field, "port" | "protocol");
+            assert_eq!(same_source_mailbox(&original, &changed), same, "{field}");
         }
     }
 
