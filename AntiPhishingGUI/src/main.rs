@@ -4025,6 +4025,15 @@ mod tests {
                 label_width > 0.0,
                 "中文字元應能正常測量與渲染，寬度需大於 0"
             );
+
+            // 介面用到的符號必須有字型可顯示，否則會變成方框
+            let font_id = egui::FontId::proportional(14.0);
+            for symbol in "📧🕵🛡⏱⚙🌙☀📅⚠✔✖❌◀▶".chars() {
+                assert!(
+                    ctx.fonts_mut(|fonts| fonts.has_glyph(&font_id, symbol)),
+                    "符號 {symbol} 沒有可用字型"
+                );
+            }
         }
     }
 
