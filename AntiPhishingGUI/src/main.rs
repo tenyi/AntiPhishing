@@ -1153,7 +1153,7 @@ impl App {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -1458,7 +1458,7 @@ impl App {
     fn show_move_confirmation(ctx: &egui::Context, app: &mut App) {
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Middle,
-            egui::Id::new("modal_backdrop"),
+            egui::Id::unique("modal_backdrop"),
         ));
         // 用視窗內座標；viewport().inner_rect 是螢幕座標，會讓遮罩錯位
         let content_rect = ctx.content_rect();
@@ -4013,12 +4013,14 @@ mod tests {
             );
 
             let mut label_width = 0.0;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let resp = ui.label("繁體中文防釣魚軟體測試");
                     label_width = resp.rect.width();
                 });
             });
+            // 測試不實際繪圖；egui 要求丟棄貼圖更新前明確清除
+            output.textures_delta.clear();
             assert!(
                 label_width > 0.0,
                 "中文字元應能正常測量與渲染，寬度需大於 0"

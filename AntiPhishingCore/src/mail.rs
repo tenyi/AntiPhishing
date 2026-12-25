@@ -760,17 +760,17 @@ pub fn external_image_targets_from_relationships(xml: &str) -> Vec<String> {
     loop {
         match reader.read_event() {
             Ok(Event::Empty(event)) | Ok(Event::Start(event))
-                if event.name().as_ref() == b"Relationship" =>
+                if event.name().as_ref() == "Relationship" =>
             {
                 let mut relationship_type = None;
                 let mut target = None;
                 let mut target_mode = None;
                 for attribute in event.attributes().flatten() {
-                    let value = String::from_utf8_lossy(attribute.value.as_ref()).into_owned();
+                    let value = attribute.value.into_owned();
                     match attribute.key.as_ref() {
-                        b"Type" => relationship_type = Some(value),
-                        b"Target" => target = Some(value),
-                        b"TargetMode" => target_mode = Some(value),
+                        "Type" => relationship_type = Some(value),
+                        "Target" => target = Some(value),
+                        "TargetMode" => target_mode = Some(value),
                         _ => {}
                     }
                 }

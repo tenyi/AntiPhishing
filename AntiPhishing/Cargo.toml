@@ -1,6 +1,6 @@
 [package]
 name = "anti-phishing"
-version = "2.7.3"
+version = "2.7.4"
 edition = "2024"
 
 [dependencies]
@@ -8,6 +8,6 @@ antiphishing-core = { path = "../AntiPhishingCore" }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6", features = ["derive"] }
-mailparse = "0.16"
+mailparse = "0.19"
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.1"
