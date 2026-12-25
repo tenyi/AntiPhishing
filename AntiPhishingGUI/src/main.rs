@@ -498,7 +498,7 @@ fn main() -> eframe::Result {
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([760.0, 720.0])
-        .with_min_inner_size([620.0, 500.0]);
+        .with_min_inner_size([620.0, 600.0]);
     if config.gui.start_minimized_to_tray {
         viewport = viewport.with_visible(false);
     }
@@ -658,6 +658,8 @@ fn same_source_mailbox(a: &ImapConfig, b: &ImapConfig) -> bool {
 }
 
 struct App {
+    /// 主畫面標題旁的圖示
+    logo: Option<egui::TextureHandle>,
     /// 設定頁的編輯草稿。
     config: Config,
     /// 僅在寫檔成功後更新，供掃描、搬移及排程使用。
@@ -805,7 +807,14 @@ impl App {
             .map(|state| state.retry_uids.clone())
             .unwrap_or_default();
         let show_confirm_dialog = !pending_queue.is_empty();
+        let logo = load_app_icon().ok().map(|(rgba, width, height)| {
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+            cc.egui_ctx
+                .load_texture("logo", image, egui::TextureOptions::LINEAR)
+        });
         Self {
+            logo,
             next_check: Instant::now() + interval(&config),
             saved_config: config.clone(),
             config,
@@ -1451,23 +1460,22 @@ impl App {
             egui::Order::Middle,
             egui::Id::new("modal_backdrop"),
         ));
-        let screen_rect = ctx
-            .input(|i| i.viewport().inner_rect)
-            .unwrap_or(egui::Rect::EVERYTHING);
-        painter.rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(170));
+        // 用視窗內座標；viewport().inner_rect 是螢幕座標，會讓遮罩錯位
+        let content_rect = ctx.content_rect();
+        painter.rect_filled(content_rect, 0.0, egui::Color32::from_black_alpha(140));
 
         let visuals = ctx.global_style().visuals.clone();
         let pal = theme::palette(&visuals);
         let frame = egui::Frame::default()
             .fill(visuals.window_fill)
             .inner_margin(egui::Margin::same(20))
-            .corner_radius(8)
-            .stroke(egui::Stroke::new(2.0, pal.danger))
+            .corner_radius(12)
+            .stroke(visuals.widgets.noninteractive.bg_stroke)
             .shadow(egui::Shadow {
                 offset: [0, 8],
-                blur: 16,
+                blur: 24,
                 spread: 0,
-                color: egui::Color32::from_black_alpha(180),
+                color: egui::Color32::from_black_alpha(90),
             });
 
         let mut close_dialog = false;
@@ -1481,15 +1489,15 @@ impl App {
             .resizable(false)
             .frame(frame)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_size([650.0, 480.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.set_width((content_rect.width() - 80.0).min(640.0));
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("⚠️ 偵測到疑似釣魚／惡意廣告郵件！")
-                            .size(22.0)
+                        egui::RichText::new("⚠ 偵測到疑似釣魚／惡意廣告郵件")
+                            .size(20.0)
                             .strong()
                             .color(pal.danger),
                     );
@@ -1497,26 +1505,34 @@ impl App {
 
                 ui.label(
                     egui::RichText::new(format!(
-                        "目前待隔離清單共 {} 封疑似郵件，請勾選要隔離（搬移至指定信箱）的項目，未勾選者將保留：",
+                        "共 {} 封待確認。勾選的郵件會搬移至隔離信箱，未勾選者保留。",
                         app.pending_queue.len()
                     ))
-                    .size(15.0)
-                    .strong(),
+                    .color(pal.muted),
                 );
 
                 // 批次勾選快捷按鈕列
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!is_moving, egui::Button::new("全選")).clicked() {
+                    if ui
+                        .add_enabled(!is_moving, egui::Button::new("全選"))
+                        .clicked()
+                    {
                         for item in &mut app.pending_queue {
                             item.selected = true;
                         }
                     }
-                    if ui.add_enabled(!is_moving, egui::Button::new("全不選")).clicked() {
+                    if ui
+                        .add_enabled(!is_moving, egui::Button::new("全不選"))
+                        .clicked()
+                    {
                         for item in &mut app.pending_queue {
                             item.selected = false;
                         }
                     }
-                    if ui.add_enabled(!is_moving, egui::Button::new("反選")).clicked() {
+                    if ui
+                        .add_enabled(!is_moving, egui::Button::new("反選"))
+                        .clicked()
+                    {
                         for item in &mut app.pending_queue {
                             item.selected = !item.selected;
                         }
@@ -1524,7 +1540,7 @@ impl App {
                     let selected_count = app.pending_queue.iter().filter(|i| i.selected).count();
                     ui.label(
                         egui::RichText::new(format!(
-                            "（已選取 {} / {} 封）",
+                            "已選取 {} / {} 封",
                             selected_count,
                             app.pending_queue.len()
                         ))
@@ -1540,7 +1556,7 @@ impl App {
                     .show(ui, |ui| {
                         for (idx, item) in app.pending_queue.iter_mut().enumerate() {
                             let item_frame = egui::Frame::group(ui.style())
-                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .inner_margin(egui::Margin::symmetric(12, 10))
                                 .stroke(egui::Stroke::new(
                                     1.0,
                                     if item.selected {
@@ -1551,23 +1567,28 @@ impl App {
                                 ));
 
                             item_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.add_enabled(!is_moving, egui::Checkbox::without_text(&mut item.selected));
+                                    ui.add_enabled(
+                                        !is_moving,
+                                        egui::Checkbox::without_text(&mut item.selected),
+                                    );
                                     ui.vertical(|ui| {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "{}. 主旨：{}（評分：{}）",
+                                                "{}. {}",
                                                 idx + 1,
-                                                item.subject,
-                                                item.score
+                                                item.subject
                                             ))
                                             .size(15.0)
                                             .strong(),
                                         );
                                         ui.label(
-                                            egui::RichText::new(format!("   理由：{}", item.reason))
-                                                .size(14.0)
-                                                .color(pal.warn),
+                                            egui::RichText::new(format!("評分 {}", item.score))
+                                                .color(pal.danger),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&item.reason).color(pal.muted),
                                         );
                                     });
                                 });
@@ -1589,19 +1610,13 @@ impl App {
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        let selected_count = app.pending_queue.iter().filter(|i| i.selected).count();
-                        let move_btn = egui::Button::new(
-                            egui::RichText::new(format!("  🚨 隔離選取郵件 ({} 封)  ", selected_count))
-                                .size(16.0)
-                                .strong()
-                                .color(egui::Color32::WHITE),
+                        let selected_count =
+                            app.pending_queue.iter().filter(|i| i.selected).count();
+                        let move_btn = theme::filled_button(
+                            format!("隔離選取郵件（{selected_count} 封）"),
+                            pal.danger_fill,
                         )
-                        .fill(if selected_count > 0 {
-                            egui::Color32::from_rgb(180, 40, 40)
-                        } else {
-                            visuals.widgets.inactive.weak_bg_fill
-                        })
-                        .min_size(egui::vec2(200.0, 38.0));
+                        .min_size(egui::vec2(180.0, 36.0));
 
                         if ui.add_enabled(selected_count > 0, move_btn).clicked() {
                             trigger_move = true;
@@ -1609,8 +1624,8 @@ impl App {
 
                         ui.add_space(8.0);
 
-                        let skip_btn = egui::Button::new(egui::RichText::new("  全部跳過（不隔離）  ").size(15.0))
-                            .min_size(egui::vec2(150.0, 38.0));
+                        let skip_btn = egui::Button::new("全部跳過（不隔離）")
+                            .min_size(egui::vec2(140.0, 36.0));
 
                         if ui.add(skip_btn).clicked() {
                             trigger_skip = true;
@@ -1618,8 +1633,8 @@ impl App {
 
                         ui.add_space(8.0);
 
-                        let later_btn = egui::Button::new(egui::RichText::new("  稍後處理  ").size(15.0))
-                            .min_size(egui::vec2(100.0, 38.0));
+                        let later_btn =
+                            egui::Button::new("稍後處理").min_size(egui::vec2(90.0, 36.0));
 
                         if ui.add(later_btn).clicked() {
                             close_dialog = true;
@@ -1652,6 +1667,9 @@ impl App {
 
         // 頂部列：標題、深淺色切換與系統設定按鈕
         ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::new(logo).fit_to_exact_size(egui::vec2(32.0, 32.0)));
+            }
             ui.heading("AntiPhishing 郵件防護");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⚙ 系統設定").clicked() {
@@ -1674,10 +1692,10 @@ impl App {
         // 待確認隔離提醒橫條
         if !self.pending_queue.is_empty() {
             egui::Frame::new()
-                .fill(pal.danger.gamma_multiply(0.18))
-                .stroke(egui::Stroke::new(1.0, pal.danger))
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(12, 8))
+                .fill(pal.danger.gamma_multiply(0.10))
+                .stroke(egui::Stroke::new(1.0, pal.danger.gamma_multiply(0.5)))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(16, 10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1690,7 +1708,10 @@ impl App {
                             .strong(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("檢視並隔離").clicked() {
+                            if ui
+                                .add(theme::filled_button("檢視並隔離", pal.danger_fill))
+                                .clicked()
+                            {
                                 self.show_confirm_dialog = true;
                             }
                         });
@@ -1724,17 +1745,25 @@ impl App {
                     );
                 });
             }
-            // 上次完成掃描的時間（含無新郵件的空掃）；空掃不寫執行紀錄，只更新此處
-            if let Some(last_check) = self.last_check {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "最後檢查時間：{}",
-                        last_check.format("%Y-%m-%d %H:%M:%S")
-                    ))
-                    .small()
-                    .color(pal.muted),
+            ui.add_space(6.0);
+            ui.columns(3, |cols| {
+                let text = cols[0].visuals().text_color();
+                // 上次完成掃描的時間（含無新郵件的空掃）；空掃不寫執行紀錄，只更新此處
+                let last_check = self.last_check.map_or("尚未檢查".to_string(), |time| {
+                    time.format("%m-%d %H:%M:%S").to_string()
+                });
+                theme::stat(&mut cols[0], "最後檢查", &last_check, text);
+                theme::stat(
+                    &mut cols[1],
+                    "下次檢查",
+                    &countdown_text(self.next_check),
+                    text,
                 );
-            }
+                let pending = self.pending_queue.len();
+                let color = if pending > 0 { pal.danger } else { text };
+                theme::stat(&mut cols[2], "待確認隔離", &format!("{pending} 封"), color);
+            });
+            ui.add_space(4.0);
             // 跨重啟由進度檔回復的最後判定郵件資訊
             if let Some((uid, subject, mail_date)) = &self.last_mail {
                 ui.label(
@@ -1754,30 +1783,30 @@ impl App {
                 // 掃描進行中停用按鈕，避免按下被靜默忽略
                 let scan_busy = self.receiver.is_some();
                 if ui
-                    .add_enabled(!scan_busy, egui::Button::new("立即掃描指定日期"))
+                    .add_enabled(
+                        !scan_busy,
+                        theme::filled_button("立即掃描指定日期", pal.primary),
+                    )
                     .clicked()
                 {
                     self.start_scan(false);
                 }
                 ui.label("日期");
                 date_picker(ui, &mut self.scan_date, &mut self.calendar_month);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "下次檢查：{} 秒後",
-                        self.next_check
-                            .saturating_duration_since(Instant::now())
-                            .as_secs()
-                    ))
-                    .color(pal.muted),
-                );
             });
 
             // 本機 .eml 判定（唯讀；可拖放檔案或資料夾到視窗）
             ui.separator();
             ui.horizontal(|ui| {
                 let busy = self.eml_receiver.is_some() || self.receiver.is_some();
-                ui.label("本機 .eml（可拖放到視窗）");
-                ui.text_edit_singleline(&mut self.eml_path_text);
+                ui.label("本機 .eml");
+                // 預留右側按鈕與進度圖示的寬度
+                let width = (ui.available_width() - 130.0).max(120.0);
+                ui.add(
+                    theme::text_input(&mut self.eml_path_text)
+                        .hint_text("輸入檔案或資料夾路徑，或直接拖放到視窗")
+                        .desired_width(width),
+                );
                 let can_run = !busy && !self.eml_path_text.trim().is_empty();
                 if ui
                     .add_enabled(can_run, egui::Button::new("判定 .eml"))
@@ -1854,7 +1883,14 @@ impl App {
                         ui.label(egui::RichText::new("尚無執行紀錄").small().color(pal.muted));
                     } else {
                         for entry in self.logs.iter().rev().take(50) {
-                            ui.label(egui::RichText::new(&entry.line).size(12.5));
+                            let (time, message) = split_log_line(&entry.line);
+                            ui.horizontal_top(|ui| {
+                                ui.label(egui::RichText::new(time).size(12.5).color(pal.muted));
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(message).size(12.5))
+                                        .wrap(),
+                                );
+                            });
                         }
                     }
                 });
@@ -1865,42 +1901,33 @@ impl App {
         let pal = theme::palette(ui.visuals());
         // 頂部控制列：返回與儲存
         ui.horizontal(|ui| {
-            if ui
-                .button(egui::RichText::new("◀ 返回監控主畫面").strong())
-                .clicked()
-            {
+            if ui.button("◀ 返回").clicked() {
                 self.active_view = ActiveView::Dashboard;
             }
+            ui.heading("系統設定");
 
-            ui.add_space(10.0);
-
-            let save_button = egui::Button::new(
-                egui::RichText::new("💾 儲存設定")
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(pal.primary);
-            if ui.add(save_button).clicked() {
-                self.save(ui.ctx());
-            }
-
-            if let Some(saved_at) = self.settings_saved_toast {
-                if saved_at.elapsed() < Duration::from_secs(4) {
-                    ui.label(
-                        egui::RichText::new("✔ 設定已成功儲存")
-                            .color(pal.ok)
-                            .strong(),
-                    );
-                } else {
-                    self.settings_saved_toast = None;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(theme::filled_button("儲存設定", pal.primary))
+                    .clicked()
+                {
+                    self.save(ui.ctx());
                 }
-            }
+
+                if let Some(saved_at) = self.settings_saved_toast {
+                    if saved_at.elapsed() < Duration::from_secs(4) {
+                        ui.label(egui::RichText::new("✔ 設定已成功儲存").color(pal.ok));
+                    } else {
+                        self.settings_saved_toast = None;
+                    }
+                }
+            });
         });
         if let Some(error) = &self.settings_error {
             ui.label(egui::RichText::new(error).color(pal.danger).strong());
         }
 
-        ui.separator();
+        ui.add_space(6.0);
 
         // 四大項導覽列
         ui.horizontal(|ui| {
@@ -1913,19 +1940,16 @@ impl App {
 
             for (tab, label) in tabs {
                 let is_selected = current_tab == tab;
-                let rich_text = if is_selected {
-                    egui::RichText::new(label).strong()
-                } else {
-                    egui::RichText::new(label)
-                };
-                let btn = egui::Button::new(rich_text).selected(is_selected);
-                if ui.add(btn).clicked() {
+                if ui
+                    .add(egui::Button::new(label).selected(is_selected))
+                    .clicked()
+                {
                     self.active_view = ActiveView::Settings(tab);
                 }
             }
         });
 
-        ui.separator();
+        ui.add_space(6.0);
 
         // 細項設定內容區
         egui::ScrollArea::vertical()
@@ -1970,7 +1994,11 @@ impl App {
                 field(ui, "帳號", &mut self.config.imap.username);
                 ui.end_row();
                 ui.label("密碼 / App Password");
-                ui.add(egui::TextEdit::singleline(&mut self.config.imap.password).password(true));
+                ui.add(
+                    theme::text_input(&mut self.config.imap.password)
+                        .password(true)
+                        .desired_width(FIELD_WIDTH),
+                );
                 ui.end_row();
                 ui.label("信箱清單");
                 ui.vertical(|ui| {
@@ -2105,7 +2133,11 @@ impl App {
                     field(ui, "伺服器網址", &mut self.config.llm.base_url);
                     ui.end_row();
                     ui.label("API 金鑰");
-                    ui.add(egui::TextEdit::singleline(&mut self.config.llm.api_key).password(true));
+                    ui.add(
+                        theme::text_input(&mut self.config.llm.api_key)
+                            .password(true)
+                            .desired_width(FIELD_WIDTH),
+                    );
                     ui.end_row();
                 }
 
@@ -2206,12 +2238,7 @@ impl App {
                 egui::DragValue::new(&mut self.config.gui.check_interval_minutes).range(1..=1440),
             );
             ui.add_space(12.0);
-            ui.label(format!(
-                "下次檢查：{} 秒後",
-                self.next_check
-                    .saturating_duration_since(Instant::now())
-                    .as_secs()
-            ));
+            ui.label(format!("下次檢查：{}後", countdown_text(self.next_check)));
         });
         ui.add_space(6.0);
         ui.checkbox(
@@ -2249,7 +2276,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("中文字型（重啟後套用）");
-            ui.text_edit_singleline(&mut self.config.gui.font_family);
+            ui.add(theme::text_input(&mut self.config.gui.font_family));
         });
         ui.add_space(8.0);
         ui.small("系統匣選單提供顯示視窗、立即掃描與結束程式。密碼會以明文儲存在 config.toml，請使用 App Password 並保護該檔案。");
@@ -2276,10 +2303,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         // 必須包在 CentralPanel 內：它負責塗上主題的 panel_fill 底色並留內距；
         // 少了它，背景會是視窗清除色（黑色），淺色主題就變成黑底白卡片且內容貼齊視窗邊緣
-        egui::CentralPanel::default().show(ui, |ui| match self.active_view {
-            ActiveView::Dashboard => self.ui_dashboard(ui),
-            ActiveView::Settings(tab) => self.ui_settings(ui, tab),
-        });
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(16);
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| match self.active_view {
+                ActiveView::Dashboard => self.ui_dashboard(ui),
+                ActiveView::Settings(tab) => self.ui_settings(ui, tab),
+            });
 
         // 搬移確認對話框：當有待隔離項目且 show_confirm_dialog 為 true 時繪製
         if self.show_confirm_dialog && !self.pending_queue.is_empty() {
@@ -2288,9 +2318,30 @@ impl eframe::App for App {
     }
 }
 
+/// 設定頁單行輸入框寬度
+const FIELD_WIDTH: f32 = 420.0;
+
+/// 距離指定時間的倒數文字，例如「29 分 58 秒」。
+fn countdown_text(at: Instant) -> String {
+    let secs = at.saturating_duration_since(Instant::now()).as_secs();
+    match secs / 60 {
+        0 => format!("{secs} 秒"),
+        minutes => format!("{minutes} 分 {} 秒", secs % 60),
+    }
+}
+
+/// 將「[日期 時間] 訊息」拆成時間與訊息；畫面只留當日紀錄，故省略日期。
+/// 格式不符（多行訊息的後續行）時整行視為訊息。
+fn split_log_line(line: &str) -> (&str, &str) {
+    line.strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .and_then(|(stamp, message)| Some((stamp.split_once(' ')?.1, message)))
+        .unwrap_or(("", line))
+}
+
 fn field(ui: &mut egui::Ui, name: &str, value: &mut String) {
     ui.label(name);
-    ui.text_edit_singleline(value);
+    ui.add(theme::text_input(value).desired_width(FIELD_WIDTH));
 }
 
 fn mailbox_field(
@@ -2327,14 +2378,21 @@ fn mailbox_field(
                     }
                 });
         }
-        ui.text_edit_singleline(selected);
+        // 有下拉選單時共用一列，寬度取剩餘空間
+        let width = ui.available_width().min(FIELD_WIDTH);
+        ui.add(theme::text_input(selected).desired_width(width));
     });
 }
 fn multiline(ui: &mut egui::Ui, label: &str, items: &mut Vec<String>) {
     ui.label(label);
     let mut text = items.join("\n");
     if ui
-        .add(egui::TextEdit::multiline(&mut text).desired_rows(4))
+        .add(
+            egui::TextEdit::multiline(&mut text)
+                .margin(theme::INPUT_MARGIN)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        )
         .changed()
     {
         *items = text
@@ -3909,6 +3967,17 @@ mod tests {
                 "不存在的字型名稱應自動退回系統繁體中文字型"
             );
         }
+    }
+
+    #[test]
+    fn log_line_splits_into_time_and_message() {
+        assert_eq!(
+            split_log_line("[2026-12-25 09:30:04] 檢查完成"),
+            ("09:30:04", "檢查完成")
+        );
+        // 訊息本身以中括號開頭但不是時間戳時，不得吃掉內容
+        assert_eq!(split_log_line("[DHL] 通知"), ("", "[DHL] 通知"));
+        assert_eq!(split_log_line("後續行"), ("", "後續行"));
     }
 
     #[test]

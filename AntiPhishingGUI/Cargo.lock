@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "anti-phishing-gui"
-version = "2.8.5"
+version = "2.9.0"
 dependencies = [
  "antiphishing-core",
  "anyhow",
